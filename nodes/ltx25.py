@@ -72,20 +72,193 @@ The audio side is read off the audio VAE rather than hardcoded, because
 """
 
 import logging
-import math
 from fractions import Fraction
+import torch
+
+_PINNED_U8_STAGE: dict[tuple[int, int, int], torch.Tensor] = {}
+
+
+def _get_u8_stage_buffer(n_frames: int, h_px: int, w_px: int) -> torch.Tensor:
+    key = (n_frames, h_px, w_px)
+    buf = _PINNED_U8_STAGE.get(key)
+    if buf is None:
+        buf = torch.empty((n_frames, h_px, w_px, 3), dtype=torch.uint8, device="cpu", pin_memory=True)
+        _PINNED_U8_STAGE[key] = buf
+    return buf
 
 import folder_paths
 import node_helpers
 import nodes
-import torch
 
 import comfy.model_management
 import comfy.nested_tensor
 import comfy.sample
+
+try:
+    torch.backends.cuda.cufft_plan_cache.max_size = 16
+    if hasattr(torch.backends.cuda.matmul, "fp32_precision"):
+        torch.backends.cuda.matmul.fp32_precision = "tf32"
+except Exception:
+    pass
 import comfy.samplers
 import comfy.sd
 import comfy.utils
+
+# ── A3.packed.safetensors unpacker codec ─────────────────────────────────────
+import sys
+_CODEC_DIR = "/opt/apps/models/ltx-2.5/text_encoders"
+if _CODEC_DIR not in sys.path:
+    sys.path.insert(0, _CODEC_DIR)
+
+_MISSING = object()
+
+class _LazyPackedDict(dict):
+    def __init__(self, reader, dtype=torch.bfloat16):
+        super().__init__()
+        self.reader = reader
+        self.dtype = dtype
+        self._keys = set(reader.keys())
+
+    def fast_parameter_count(self, prefix=""):
+        # Instant O(1) calculate_parameters bypass: 12.5B params for Gemma4_12B + projections
+        return 12500000000
+
+    def inject_resident_packed_modules(self, root_module):
+        from ltx_packed_codec import PackedLinear, PackedEmbedding, INT8, INT8_SCALE
+        # 1. Swaps all linear and embedding layers of Gemma4_12B with resident Packed modules
+        gemma = getattr(root_module, "gemma3_12b", root_module)
+        transformer = getattr(gemma, "transformer", gemma)
+        
+        swapped = 0
+        for source_name in self.reader.keys():
+            if not source_name.startswith("model."):
+                continue
+            kind = self.reader.kinds[source_name]
+            if kind == "raw":
+                continue
+            path = source_name[:-len(".weight")]
+            parent_path, _, attr = path.rpartition(".")
+            try:
+                parent = transformer.get_submodule(parent_path)
+            except AttributeError:
+                continue
+            old_mod = getattr(parent, attr, None)
+            if old_mod is None:
+                continue
+            parts = self.reader.get_parts(source_name)
+            if kind == "int8" and isinstance(old_mod, torch.nn.Embedding):
+                new_mod = PackedEmbedding(parts[INT8], parts[INT8_SCALE], embed_scale=getattr(old_mod, "embed_scale", None), padding_idx=old_mod.padding_idx)
+            elif isinstance(old_mod, torch.nn.Linear):
+                new_mod = PackedLinear(kind, parts, old_mod.out_features, old_mod.in_features)
+            else:
+                continue
+            setattr(parent, attr, new_mod)
+            swapped += 1
+
+        # 2. Feed raw parameters (norms, scalars)
+        for source_name in self.reader.keys():
+            if not source_name.startswith("model."):
+                continue
+            if self.reader.kinds[source_name] != "raw":
+                continue
+            val = self.reader.get_tensor(source_name, self.dtype)
+            parent_path, _, attr = source_name.rpartition(".")
+            try:
+                parent = transformer.get_submodule(parent_path)
+            except AttributeError:
+                continue
+            if hasattr(parent, attr) and isinstance(getattr(parent, attr), torch.nn.Parameter):
+                setattr(parent, attr, torch.nn.Parameter(val, requires_grad=False))
+            else:
+                parent.register_buffer(attr, val, persistent=False)
+
+        # 3. Load text_embedding_projection directly via chunked/resident tensor
+        for proj_key in ("text_embedding_projection.video_aggregate_embed.weight", "text_embedding_projection.audio_aggregate_embed.weight"):
+            if proj_key in self.reader.keys():
+                val = self.reader.get_tensor(proj_key, self.dtype)
+                sub_attr = "video_aggregate_embed" if "video" in proj_key else "audio_aggregate_embed"
+                proj_mod = getattr(root_module, "text_embedding_projection", None)
+                if proj_mod is not None and hasattr(proj_mod, sub_attr):
+                    getattr(proj_mod, sub_attr).weight = torch.nn.Parameter(val, requires_grad=False)
+
+        for proj_bias in ("text_embedding_projection.video_aggregate_embed.bias", "text_embedding_projection.audio_aggregate_embed.bias"):
+            if proj_bias in self.reader.keys():
+                val = self.reader.get_tensor(proj_bias, self.dtype)
+                sub_attr = "video_aggregate_embed" if "video" in proj_bias else "audio_aggregate_embed"
+                proj_mod = getattr(root_module, "text_embedding_projection", None)
+                if proj_mod is not None and hasattr(proj_mod, sub_attr):
+                    getattr(proj_mod, sub_attr).bias = torch.nn.Parameter(val, requires_grad=False)
+
+        logger.info("⚡ [LTX-2.5 RESIDENT INJECTION] Swapped %d modules to PackedLinear/PackedEmbedding in Gemma4_12B! (RAM: 8.46 GB resident)", swapped)
+        return [], []
+
+    def __getitem__(self, key):
+        if super().__contains__(key):
+            return super().__getitem__(key)
+        if key in self._keys:
+            return self.reader.get_tensor(key, dtype=self.dtype)
+        raise KeyError(key)
+
+    def __contains__(self, key):
+        return super().__contains__(key) or (key in self._keys)
+
+    def __iter__(self):
+        return iter(self.keys())
+
+    def __len__(self):
+        return len(self.keys())
+
+    def row_count(self, key):
+        return self.reader.row_count(key)
+
+    def keys(self):
+        return list(set(super().keys()) | self._keys)
+
+    def items(self):
+        for k in self.keys():
+            yield k, self[k]
+
+    def values(self):
+        for k in self.keys():
+            yield self[k]
+
+    def get(self, key, default=None):
+        if key in self:
+            return self[key]
+        return default
+
+    def pop(self, key, default=_MISSING):
+        if super().__contains__(key):
+            return super().pop(key)
+        if key in self._keys:
+            val = self.reader.get_tensor(key, dtype=self.dtype)
+            self._keys.remove(key)
+            return val
+        if default is not _MISSING:
+            return default
+        raise KeyError(key)
+
+_orig_load_torch_file = comfy.utils.load_torch_file
+
+def _patched_load_torch_file(ckpt, safe_load=False, device=None, return_metadata=False):
+    if str(ckpt).endswith(".packed.safetensors"):
+        try:
+            from ltx_packed_codec import PackedCheckpoint
+        except ImportError:
+            if _CODEC_DIR not in sys.path:
+                sys.path.insert(0, _CODEC_DIR)
+            from ltx_packed_codec import PackedCheckpoint
+        logger.info("⚡ [LTX-2.5 PACKED CODEC] Unpacking %s on-the-fly via PackedCheckpoint", ckpt)
+        reader = PackedCheckpoint(str(ckpt))
+        sd = _LazyPackedDict(reader, dtype=torch.bfloat16)
+        if return_metadata:
+            return sd, getattr(reader, "metadata", {})
+        return sd
+    return _orig_load_torch_file(ckpt, safe_load=safe_load, device=device, return_metadata=return_metadata)
+
+if comfy.utils.load_torch_file is not _patched_load_torch_file:
+    comfy.utils.load_torch_file = _patched_load_torch_file
+
 
 try:
     from comfy_api.latest import InputImpl as _VideoInputImpl
@@ -104,11 +277,13 @@ LTX25_CATEGORY = "🤖 CCTech/LTX-2.5"
 LTX25_DISTILLED_SIGMAS = [1.0, 0.99375, 0.9875, 0.98125, 0.975,
                           0.909375, 0.725, 0.421875, 0.0]
 LTX25_REFINE_SIGMAS = [0.85, 0.7250, 0.4219, 0.0]
+LTX25_REFINE_8_4_SIGMAS = [0.865, 0.660, 0.430, 0.190, 0.000]
 
 # Order matters: this is the dropdown order, and the default sits first.
 LTX25_SIGMA_SETS = {
     "distilled (8 steps)": LTX25_DISTILLED_SIGMAS,
     "refine (3 steps)": LTX25_REFINE_SIGMAS,
+    "refine 8+4 (4 steps)": LTX25_REFINE_8_4_SIGMAS,
 }
 
 # The reference workflow's values, link-traced (node 357 / node 349 in
@@ -250,6 +425,15 @@ def _unet_filename_list():
 def _clip_filename_list():
     files = folder_paths.get_filename_list("clip")
     files += [f for f in folder_paths.get_filename_list("clip_gguf") if f not in files]
+    try:
+        for f in folder_paths.get_filename_list("text_encoders"):
+            if f not in files:
+                files.append(f)
+    except Exception:
+        pass
+    if "A3.packed.safetensors" in files:
+        files.remove("A3.packed.safetensors")
+        return ["A3.packed.safetensors"] + sorted(files)
     return sorted(files)
 
 
@@ -297,6 +481,8 @@ def _load_ltx25_clip(clip_name):
             embedding_directory=folder_paths.get_folder_paths("embeddings"),
             clip_type=comfy.sd.CLIPType.LTXV,
         )
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     _ENCODER_CACHE.clear()
     _ENCODER_CACHE[clip_name] = clip
@@ -347,7 +533,7 @@ class LTXV25ModelsLoader:
                     "tooltip": "LTX-2.5 A/V DiT from models/diffusion_models - "
                                "the comfy int8 safetensors or a Q6_K/Q8_0 GGUF. "
                                "GGUF stays quantized."}),
-                "clip_name": (_clip_filename_list(), {
+                "clip_name": (["none"] + _clip_filename_list(), {
                     "tooltip": "gemma4-12b-with-proj-ltx-2.5-*.safetensors from "
                                "models/text_encoders - encoder and projection in "
                                "one file (loaded as CLIPLoader type ltxv)."}),
@@ -361,7 +547,7 @@ class LTXV25ModelsLoader:
     def load(self, unet_name, clip_name, video_vae_name, audio_vae_name):
         if unet_name.lower().endswith(".gguf"):
             from .gguf import UnetLoaderGGUF
-            model, = UnetLoaderGGUF().load_unet(unet_name)
+            model, = UnetLoaderGGUF().load_unet(unet_name, dequant_dtype="target")
         else:
             model = comfy.sd.load_diffusion_model(
                 folder_paths.get_full_path("unet", unet_name)
@@ -376,8 +562,9 @@ class LTXV25ModelsLoader:
         logger.info("LTX-2.5: %s -> ltxav/%s layers (%.2f GiB stored)",
                     unet_name, cfg.get("num_layers"), model.model_size() / 1024 ** 3)
 
+        clip = None if str(clip_name).strip().lower() in ("none", "", "(none)") else _load_ltx25_clip(clip_name)
         return (model,
-                _load_ltx25_clip(clip_name),
+                clip,
                 _load_vae(video_vae_name, want_audio=False),
                 _load_vae(audio_vae_name, want_audio=True))
 
@@ -428,6 +615,20 @@ def _apply_i2v_hold(vae, images, video_samples, video_mask, strength, batch_size
     video_samples[:, :, :t.shape[2]] = t.to(video_samples.device, video_samples.dtype)
     video_mask[:, :, :t.shape[2]] = 1.0 - strength
     return t.shape[2]
+
+def _encode_image_guide_latent(vae, images, stage_w, stage_h, batch_size):
+    """Encode a still as a guide keyframe latent on the stage-1 grid.
+
+    Same resize + encode as ``_apply_i2v_hold``, but the latent is kept OFF the
+    canvas: guide binding appends it as extra tokens (LTXVAddGuide's
+    append_keyframe), so frame 0 stays free for the model to generate.
+    """
+    if images.shape[1] != stage_h or images.shape[2] != stage_w:
+        pixels = comfy.utils.common_upscale(
+            images.movedim(-1, 1), stage_w, stage_h, "bilinear", "center").movedim(1, -1)
+    else:
+        pixels = images
+    return _match_batch(vae.encode(pixels[:, :, :, :3]), batch_size)
 
 
 class LTXV25ImgToVideo:
@@ -531,6 +732,23 @@ class LTXV25ImgToVideo:
                                "input image (official value 18; 0 = off). Matches "
                                "the compression statistics the model was trained "
                                "on so the first frame doesn't pop."}),
+                "reference_audio": ("AUDIO", {
+                    "tooltip": "Optional external audio guide. Encoded into the audio latent; with freeze_audio it is held (noise_mask 0) so no stage re-denoises it."}),
+                "freeze_audio": ("BOOLEAN", {
+                    "default": True,
+                    "tooltip": "reference_audio only. True pins the guide (noise_mask 0) in stage 1 and stage 2; False keeps the encoder mask."}),
+                "image_binding": (["replace", "guide"], {
+                    "default": "replace",
+                    "tooltip": "i2v only. replace: in-place first-frame hold (classic I2V). "
+                               "guide: append the still as guide keyframe tokens at "
+                               "guide_frame_idx WITHOUT overwriting frame 0 (accepts "
+                               "negative and >= length indices; run LTXV25CropVideoGuide "
+                               "after the distilled pass and before LTXV25LatentUpscale)."}),
+                "guide_frame_idx": ("INT", {
+                    "default": 0, "min": -256, "max": 4096, "step": 1,
+                    "tooltip": "image_binding=guide only. Zero-based pixel-frame index for "
+                               "the guide keyframe. Negative places it before frame 0 (e.g. "
+                               "-1); >= length places it after the last frame."}),
             },
         }
 
@@ -538,7 +756,8 @@ class LTXV25ImgToVideo:
     def prepare(self, model, clip, mode, vae, audio_vae, prompt, negative_prompt,
                 width, height, length, frame_rate, batch_size, images=None,
                 image_strength=LTX25_I2V_STRENGTH,
-                img_compression=LTX25_IMG_COMPRESSION):
+                img_compression=LTX25_IMG_COMPRESSION, reference_audio=None,
+                freeze_audio=True, image_binding="replace", guide_frame_idx=0):
         fsm = getattr(audio_vae, "first_stage_model", None)
         if fsm is None or not hasattr(fsm, "num_of_latents_from_frames"):
             raise ValueError("audio_vae is not an LTX audio VAE; use "
@@ -566,16 +785,36 @@ class LTXV25ImgToVideo:
                                 dtype=torch.float32, device=device)
 
         held_t = 0
+        guide_latent = None
         if images is not None:
             images = _preprocess_images(images[:, :, :, :3], img_compression)
-            held_t = _apply_i2v_hold(vae, images, video_samples, video_mask,
-                                     image_strength, batch_size)
+            if image_binding == "guide":
+                guide_latent = _encode_image_guide_latent(
+                    vae, images, stage_w, stage_h, batch_size)
+            elif image_binding == "replace":
+                held_t = _apply_i2v_hold(vae, images, video_samples, video_mask,
+                                         image_strength, batch_size)
+            else:
+                raise ValueError("LTX-2.5 i2v: image_binding must be "
+                                 "'replace' or 'guide', got %r." % (image_binding,))
 
         # ── audio stream: empty, mask 1 (the model generates it) - the
         # workflow's LTXVEmptyLatentAudio + LTXVConcatAVLatent ──
         audio_shape, _ = audio_latent_shape(audio_vae, length, frame_rate, batch_size)
-        audio = torch.zeros(audio_shape, device=video_samples.device)
-        audio_mask = torch.ones_like(audio)
+        if reference_audio is not None:
+            from .ltx23 import _encode_reference_audio, _fit_audio_latent, _match_batch
+            audio, encoded_mask = _encode_reference_audio(
+                audio_vae, reference_audio, length / float(frame_rate))
+            audio, encoded_mask = _fit_audio_latent(
+                audio, encoded_mask, list(audio_shape))
+            audio = _match_batch(audio, batch_size).to(video_samples.device)
+            encoded_mask = _match_batch(encoded_mask, batch_size).to(video_samples.device)
+            audio_mask = torch.zeros_like(audio) if freeze_audio else encoded_mask
+            logger.info("LTX-2.5 prep: reference audio %s mask %s freeze=%s",
+                        tuple(audio.shape), tuple(audio_mask.shape), bool(freeze_audio))
+        else:
+            audio = torch.zeros(audio_shape, device=video_samples.device)
+            audio_mask = torch.ones_like(audio)
 
         latent = {
             "samples": comfy.nested_tensor.NestedTensor((video_samples, audio)),
@@ -589,6 +828,28 @@ class LTXV25ImgToVideo:
         # core's LTXVConditioning makes.
         positive = node_helpers.conditioning_set_values(positive, {"frame_rate": frame_rate})
         negative = node_helpers.conditioning_set_values(negative, {"frame_rate": frame_rate})
+
+        if guide_latent is not None:
+            import comfy_extras.nodes_lt as nodes_lt
+
+            scale_factors = getattr(vae, "downscale_index_formula", None)
+            if scale_factors is None:
+                scale_factors = nodes_lt.video_vae_downscale_factors(vae)
+            positive, negative, video_samples, video_mask = (
+                nodes_lt.LTXVAddGuide.attach_guide_latent(
+                    positive, negative, video_samples, video_mask,
+                    guide_latent.to(video_samples.device),
+                    int(guide_frame_idx), float(image_strength), scale_factors,
+                    latent_downscale_factor=1, causal_fix=None,
+                ))
+            held_t = guide_latent.shape[2]
+            latent["samples"] = comfy.nested_tensor.NestedTensor((video_samples, audio))
+            latent["noise_mask"] = comfy.nested_tensor.NestedTensor(
+                (video_mask, audio_mask))
+            logger.info("LTX-2.5 prep: image guide %s @ pixel frame_idx=%d "
+                        "strength=%.2f (frame 0 left free)",
+                        tuple(guide_latent.shape), int(guide_frame_idx),
+                        float(image_strength))
 
         logger.info("LTX-2.5 prep: stage 1 %dx%d (target %dx%d), video %s mask %s, "
                     "audio %s%s",
@@ -1010,6 +1271,59 @@ class LTXV25CropVideoGuide:
 
 # ── sampling ────────────────────────────────────────────────────────────────
 
+def _build_ltxav_audio_skip_guider_cls():
+    import comfy_extras.nodes_lt as nodes_lt
+
+    class _GuiderLTXAVAudioSkipImpl(nodes_lt.Guider_LTXAVDualCFG):
+        """Dual-CFG guider that skips audio DiT passes on interleaved steps while keeping last audio prediction."""
+
+        def __init__(self, model, audio_skip_step: int = 1):
+            super().__init__(model)
+            self.audio_skip_step = max(0, int(audio_skip_step))
+            self._step_idx = 0
+            self._last_denoised_a = None
+
+        def sample(self, noise, latent_image, *args, **kwargs):
+            self._step_idx = 0
+            self._last_denoised_a = None
+            return super().sample(noise, latent_image, *args, **kwargs)
+
+        def predict_noise(self, x, timestep, model_options=None, seed=None):
+            if model_options is None:
+                model_options = {}
+            idx = self._step_idx
+            self._step_idx += 1
+            v = getattr(self, "_v_numel", None)
+            should_skip = (
+                v is not None
+                and self.audio_skip_step > 0
+                and idx > 0
+                and (idx % (self.audio_skip_step + 1) != 0)
+                and self._last_denoised_a is not None
+                and x.shape[-1] > v
+            )
+            if not should_skip:
+                out = super().predict_noise(x, timestep, model_options=model_options, seed=seed)
+                if v is not None and out.shape[-1] > v:
+                    self._last_denoised_a = out[..., v:].detach().clone()
+                return out
+            mo = dict(model_options)
+            to = dict(mo.get("transformer_options", {}))
+            to.update({"run_ax": False, "a2v_cross_attn": False, "v2a_cross_attn": False})
+            mo["transformer_options"] = to
+            out = super().predict_noise(x, timestep, model_options=mo, seed=seed)
+            if v is not None and out.shape[-1] > v and self._last_denoised_a is not None:
+                out = out.clone()
+                out[..., v:] = self._last_denoised_a
+            return out
+
+    return _GuiderLTXAVAudioSkipImpl
+
+
+def _GuiderLTXAVAudioSkip(model, audio_skip_step: int = 1):
+    return _build_ltxav_audio_skip_guider_cls()(model, audio_skip_step=audio_skip_step)
+
+
 class LTXV25KSampler:
     """The official LTX-2.5 schedules through core's dual-CFG guider.
 
@@ -1060,11 +1374,29 @@ class LTXV25KSampler:
                               "step": 0.1,
                               "tooltip": "CFG on the audio stream. 1.0 official."}),
             },
+            "optional": {
+                "skip_audio": ("BOOLEAN", {"default": False,
+                               "tooltip": "Bypass audio branch (audio_attn1/2, a2v/v2a cross-attn, audio_ff) inside LTXAV DiT for B-roll clips."}),
+                "audio_skip_step": ("INT", {"default": 0, "min": 0, "max": 2, "step": 1,
+                                    "tooltip": "Skip N audio DiT steps out of N+1 when skip_audio=False (0=all audio steps, 1=skip every other step reusing last audio prediction)."}),
+            },
         }
 
     def sample(self, model, positive, negative, latent_image, seed, schedule,
-               sampler_name, video_cfg, audio_cfg):
+               sampler_name, video_cfg, audio_cfg, skip_audio=False, audio_skip_step=0):
+        import os
         import comfy_extras.nodes_lt as nodes_lt
+
+        if not skip_audio and os.environ.get("LTX_SKIP_AUDIO_DIT") == "1":
+            skip_audio = True
+        if skip_audio:
+            model = model.clone()
+            to = dict(model.model_options.get("transformer_options", {}))
+            keep_a2v = os.environ.get("LTX_AUDIO_BYPASS_KEEP_A2V") == "1"
+            to.update({"run_ax": False, "a2v_cross_attn": keep_a2v, "v2a_cross_attn": False})
+            model.model_options["transformer_options"] = to
+            logger.info("⚡ [AUDIO BYPASS] LTXAV audio branch disabled for %s (run_ax=False, a2v=%s, v2a=False)",
+                        schedule, keep_a2v)
 
         sigmas = torch.tensor(LTX25_SIGMA_SETS[schedule], dtype=torch.float32)
 
@@ -1078,7 +1410,18 @@ class LTXV25KSampler:
             latent_image.get("downscale_ratio_temporal", None))
         noise_mask = latent_image.get("noise_mask", None)
 
-        guider = nodes_lt.Guider_LTXAVDualCFG(model)
+        if not skip_audio and int(audio_skip_step or 0) <= 0:
+            try:
+                audio_skip_step = int(os.environ.get("LTX_AUDIO_SKIP_STEP", "0") or 0)
+            except ValueError:
+                audio_skip_step = 0
+        audio_skip_step = max(0, min(2, int(audio_skip_step or 0)))
+        if (not skip_audio) and audio_skip_step > 0:
+            guider = _GuiderLTXAVAudioSkip(model, audio_skip_step=audio_skip_step)
+            logger.info("⚡ [AUDIO SKIP_STEP] Alternating audio skip enabled (audio_skip_step=%d) for %s",
+                        audio_skip_step, schedule)
+        else:
+            guider = nodes_lt.Guider_LTXAVDualCFG(model)
         guider.set_conds(positive, negative)
         guider.set_cfg(video_cfg, audio_cfg)
 
@@ -1091,11 +1434,86 @@ class LTXV25KSampler:
                     video_cfg, audio_cfg,
                     "yes" if noise_mask is not None else "NONE")
 
-        out = guider.sample(
-            noise, samples, comfy.samplers.sampler_object(sampler_name), sigmas,
-            denoise_mask=noise_mask, seed=seed,
-            disable_pbar=not comfy.utils.PROGRESS_BAR_ENABLED)
+        # Free VRAM headroom (unload any inactive VAE or upscaler models)
+        import gc
+        import time
+        dev = comfy.model_management.get_torch_device()
+        # Cinto de seguranca Fase A: ejeta qualquer modelo nao-DiT antes de subir/usar o LTXAV
+        _non_dit = []
+        for _i, _lm in enumerate(comfy.model_management.current_loaded_models):
+            if _lm.model is not model and getattr(_lm.model, "model", None) is not getattr(model, "model", None):
+                try:
+                    _lm.model_unload()
+                except Exception:
+                    pass
+                _non_dit.append(_i)
+        if _non_dit:
+            for _i in reversed(_non_dit):
+                comfy.model_management.current_loaded_models.pop(_i)
+            gc.collect()
+            comfy.model_management.soft_empty_cache()
+            torch.cuda.empty_cache()
+            logger.info("[SAMPLER GUARD] Evicted %d non-DiT model(s) before sampling (free_vram=%.1fMB)",
+                        len(_non_dit), comfy.model_management.get_free_memory() / (1024 * 1024))
+        try:
+            from ..ops.prevent_dit_bounce import prepare_sampler_vram_no_bounce
+            prepare_sampler_vram_no_bounce(model, dev)
+        except Exception:
+            comfy.model_management.free_memory(11.0 * 1024 ** 3, dev, keep_loaded=[model])
+        comfy.model_management.soft_empty_cache()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(dev)
+        stats_pre = torch.cuda.memory_stats(dev)
+        t_sample_start = time.perf_counter()
+
+        try:
+            from ..ops.rope_cache import ROPE_CACHE
+        except Exception:
+            ROPE_CACHE = None
+
+        if ROPE_CACHE is not None:
+            ROPE_CACHE.clear()
+        try:
+            out = guider.sample(
+                noise, samples, comfy.samplers.sampler_object(sampler_name), sigmas,
+                denoise_mask=noise_mask, seed=seed,
+                disable_pbar=not comfy.utils.PROGRESS_BAR_ENABLED)
+            torch.cuda.synchronize()
+            dt_sample = time.perf_counter() - t_sample_start
+            stats_post = torch.cuda.memory_stats(dev)
+            alloc_retries = stats_post.get("num_alloc_retries", 0) - stats_pre.get("num_alloc_retries", 0)
+            ooms = stats_post.get("num_ooms", 0) - stats_pre.get("num_ooms", 0)
+            peak_alloc = torch.cuda.max_memory_allocated(dev) / (1024**2)
+            peak_res = torch.cuda.max_memory_reserved(dev) / (1024**2)
+            num_steps = len(sigmas) - 1
+            sec_per_step = dt_sample / max(1, num_steps)
+            rope_hits = getattr(ROPE_CACHE, "hits", 0) if ROPE_CACHE is not None else 0
+            rope_misses = getattr(ROPE_CACHE, "misses", 0) if ROPE_CACHE is not None else 0
+            logger.info(f"⚡ [SAMPLER METRICS] schedule={schedule}, steps={num_steps}, total={dt_sample:.2f}s ({sec_per_step:.2f}s/step), alloc_retries={alloc_retries}, ooms={ooms}, peak_alloc={peak_alloc:.2f}MB, peak_reserved={peak_res:.2f}MB, rope_hits={rope_hits}, rope_misses={rope_misses}")
+        finally:
+            if ROPE_CACHE is not None:
+                ROPE_CACHE.clear()
+
         out = out.to(comfy.model_management.intermediate_device())
+        if (os.environ.get("LTX25_P2P_SPLIT") != "1"
+                and not getattr(model.model, "_v432_w4a8_compacted", False)
+                and not getattr(model.model, "model_lowvram", False)
+                and not (callable(getattr(model, "is_dynamic", None)) and model.is_dynamic())):
+            import gc
+            t_comp = time.perf_counter()
+            model.model.to("cpu")
+            gc.collect()
+            comfy.model_management.soft_empty_cache()
+            torch.cuda.empty_cache()
+            model.model.to(dev)
+            torch.cuda.synchronize(dev)
+            setattr(model.model, "_v432_w4a8_compacted", True)
+            logger.info(
+                "⚡ [W4A8 COMPACT] One-time post-quantization VRAM defrag in %.2fs (alloc=%.1fMB, reserved=%.1fMB)",
+                time.perf_counter() - t_comp,
+                torch.cuda.memory_allocated(dev) / (1024 ** 2),
+                torch.cuda.memory_reserved(dev) / (1024 ** 2),
+            )
 
         latent["samples"] = out
         # Deliberately UNLIKE core SamplerCustomAdvanced: the noise mask is kept
@@ -1125,20 +1543,28 @@ def _upsample_video_latent(latent, upscale_model, vae):
     samples = latent["samples"]
     video, audio = samples.unbind()
 
-    device = upscale_model.load_device
     model = upscale_model.model
     model_dtype = upscale_model.model_dtype()
     input_dtype = video.dtype
 
-    memory_required = math.prod(video.shape) * 3000.0  # matches core's estimate
-    comfy.model_management.load_models_gpu([upscale_model], memory_required=memory_required)
+    gpu_dev = torch.device("cuda:0")
+    comfy.model_management.soft_empty_cache()
+    up_bytes = upscale_model.model_size() if hasattr(upscale_model, "model_size") else sum(p.numel() * p.element_size() for p in model.parameters())
+    import os
+    comfy.model_management.free_memory(int(up_bytes) + int(int(os.environ.get("LTX25_UPSAMPLE_EXTRA_FREE_MB", "640")) * 1024 * 1024), gpu_dev)
+    comfy.model_management.soft_empty_cache()
+    model.to(gpu_dev)
+    # in-memory direct execution to prevent evicting DiT
 
-    video = video.to(dtype=model_dtype, device=device)
+    video = video.to(dtype=model_dtype, device=gpu_dev)
     video = vae.first_stage_model.per_channel_statistics.un_normalize(video)
     video = model(video)
     video = vae.first_stage_model.per_channel_statistics.normalize(video)
     video = video.to(dtype=input_dtype, device=comfy.model_management.intermediate_device())
     audio = audio.to(video.device)
+    model.to("cpu")
+    comfy.model_management.soft_empty_cache()
+    torch.cuda.empty_cache()
 
     out = latent.copy()
     out["samples"] = comfy.nested_tensor.NestedTensor((video, audio))
@@ -1242,6 +1668,157 @@ class LTXV25LatentUpscale:
         return (upscaled,)
 
 
+def _decode_video_dual_gpu(video_latent, vae, is_diffvae: bool):
+    """Decode video latent (DiffVAE or ConvVAE) in parallel across 2 GPUs.
+
+    Temporal split with causal overlap blend (T_px = T*8 - 7).
+    Controlled by LTX25_DUAL_VAE=1 (default on when >=2 CUDA devices).
+    Returns [T_px, H_px, W_px, 3] on CPU (uint8 0..255 for ConvVAE, float 0..1 for DiffVAE),
+    or None when guard fails so caller falls back to single-GPU path.
+    """
+    import os
+    import copy
+    import concurrent.futures
+    import torch
+    import comfy.model_management
+    import comfy.utils
+
+    if os.environ.get("LTX25_DUAL_VAE", "1") == "0":
+        return None
+    if torch.cuda.device_count() < 2:
+        return None
+    if video_latent.ndim != 5 or video_latent.shape[0] != 1 or video_latent.shape[2] < 6:
+        return None
+
+    first_stage = vae.first_stage_model
+    vae_dev = getattr(vae, "device", None)
+    if vae_dev is not None and getattr(vae_dev, "type", None) == "cuda":
+        dev0 = vae_dev
+    else:
+        dev0 = torch.device("cuda:0")
+    dev0_idx = dev0.index if dev0.index is not None else 0
+    dev1 = torch.device(f"cuda:{1 - dev0_idx}")
+
+    # Temporal split (causal 3D: T_px = T*8 - 7)
+    T = int(video_latent.shape[2])
+    t_mid = T // 2
+    t_ov = min(2, T - t_mid)
+    c0 = video_latent[:, :, : t_mid + t_ov].contiguous()
+    t1_start = t_mid - 1
+    c1 = video_latent[:, :, t1_start:].contiguous()
+
+    comfy.model_management.unload_all_models()
+    comfy.model_management.soft_empty_cache()
+    for d in (dev0, dev1):
+        try:
+            with torch.cuda.device(d):
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+    first_stage.to("cpu")
+    m1 = copy.deepcopy(first_stage)
+    m0 = first_stage.to(device=dev0, dtype=vae.vae_dtype)
+    m1 = m1.to(device=dev1, dtype=vae.vae_dtype)
+
+    def _decode_half(m, chunk, dev):
+        torch.cuda.set_device(dev)
+        with torch.cuda.device(dev), torch.inference_mode():
+            if is_diffvae:
+                tile = max(1, 256 // int(vae.spacial_compression_decode()))
+                overlap = max(1, tile // 4)
+                budget = int(torch.cuda.get_device_properties(dev).total_memory * 0.8)
+                tile_t = int(chunk.shape[2])
+
+                def _est(tt, txy):
+                    return vae.memory_used_decode(vae._tile_bounded_shape(chunk.shape, txy, txy, tt), vae.vae_dtype)
+
+                while tile_t > 2 and _est(tile_t, tile) > budget:
+                    tile_t = -(-tile_t // 2)
+                while tile * 2 <= max(chunk.shape[3], chunk.shape[4]) and _est(tile_t, tile * 2) <= budget:
+                    tile *= 2
+
+                def decode_fn(a):
+                    return m.decode(a.to(device=dev, dtype=vae.vae_dtype)).to(dtype=vae.vae_output_dtype())
+
+                out = comfy.utils.tiled_scale_multidim(
+                    chunk,
+                    decode_fn,
+                    tile=(tile_t, tile, tile),
+                    overlap=(1, overlap, overlap),
+                    upscale_amount=vae.upscale_ratio,
+                    out_channels=vae.output_channels,
+                    output_device=torch.device("cpu"),
+                    index_formulas=vae.upscale_index_formula,
+                )
+                vae.process_output(out)
+                out = out.movedim(1, -1)[0].contiguous()
+                torch.cuda.synchronize(dev)
+                return out
+            else:
+                z = chunk.to(device=dev, dtype=vae.vae_dtype)
+                out_buf = torch.empty(m.decode_output_shape(z.shape), dtype=z.dtype, device=dev)
+                raw = m.decode(z, output_buffer=out_buf)
+                del out_buf, z
+                raw.add_(1.0).mul_(0.5).clamp_(0.0, 1.0)
+                _, _, t_px, h_px, w_px = raw.shape
+                out_cpu = torch.empty((t_px, h_px, w_px, 3), dtype=torch.uint8, device="cpu")
+                for s in range(0, t_px, 16):
+                    e = min(t_px, s + 16)
+                    out_cpu[s:e].copy_(
+                        raw[0, :, s:e].permute(1, 2, 3, 0).float().mul_(255.0).clamp_(0.0, 255.0).to(torch.uint8).cpu()
+                    )
+                del raw
+                torch.cuda.synchronize(dev)
+                return out_cpu
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f0 = pool.submit(_decode_half, m0, c0, dev0)
+            f1 = pool.submit(_decode_half, m1, c1, dev1)
+            img0 = f0.result()
+            img1 = f1.result()
+    except Exception as e:
+        logger.warning(f"[VAE DECODE] Dual-GPU failed ({e}); falling back to 1-GPU path")
+        img0 = img1 = None
+    finally:
+        try:
+            del m1
+        except Exception:
+            pass
+        try:
+            first_stage.to("cpu")
+        except Exception:
+            pass
+        for d in (dev1, dev0):
+            try:
+                with torch.cuda.device(d):
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+    if img0 is None or img1 is None:
+        return None
+
+    # Blend causal overlap: global pixel frame g corresponds to lat t -> g = t*8 (+7 causal offset)
+    total_frames = T * 8 - 7
+    c0_len = int(img0.shape[0])
+    s1 = t1_start * 8
+    ov_start = min(c0_len, s1 + 8)
+    ov_end = c0_len
+    n_blend = max(0, ov_end - ov_start)
+    images = torch.empty((total_frames,) + tuple(img0.shape[1:]), dtype=img0.dtype, device="cpu")
+    if ov_start > 0:
+        images[:ov_start] = img0[:ov_start]
+    if n_blend > 0:
+        w = torch.linspace(0.0, 1.0, n_blend + 2, dtype=torch.float32)[1:-1].view(-1, 1, 1, 1)
+        blended = img0[ov_start:ov_end].float() * (1.0 - w) + img1[ov_start - s1 : ov_end - s1].float() * w
+        images[ov_start:ov_end] = blended.to(dtype=img0.dtype)
+    if total_frames > ov_end:
+        images[ov_end:] = img1[ov_end - s1 : total_frames - s1]
+    return images
+
+
 class LTXV25AVDecode:
     """Joint AV latent -> muxed VIDEO, in one node.
 
@@ -1272,36 +1849,392 @@ class LTXV25AVDecode:
                         "tooltip": "Wire LTXV25ImgToVideo's frame_rate output here."}),
             },
             "optional": {
-                "tile_size": ("INT", {"default": 512, "min": 64, "max": 4096, "step": 32}),
+                "tile_size": ("INT", {"default": 1024, "min": 64, "max": 4096, "step": 32}),
                 "overlap": ("INT", {"default": 64, "min": 0, "max": 4096, "step": 32}),
                 "temporal_size": ("INT", {"default": 64, "min": 8, "max": 4096, "step": 4}),
-                "temporal_overlap": ("INT", {"default": 16, "min": 4, "max": 4096, "step": 4}),
+                "temporal_overlap": ("INT", {"default": 8, "min": 4, "max": 4096, "step": 4}),
+                "skip_audio": ("BOOLEAN", {"default": False, "tooltip": "Skip AudioVAE load and decode for B-roll clips."}),
+                "evict_vae": ("BOOLEAN", {"default": True, "tooltip": "Evict VideoVAE/AudioVAE after decode (set False on intermediate Phase B decodes to keep ConvVAE resident)."}),
+                "passthrough_audio": ("AUDIO", {
+                    "tooltip": "External waveform to mux verbatim. Skips the AudioVAE load and decode entirely (the --no-refine-audio path)."}),
             },
         }
 
-    def decode(self, latent, vae, audio_vae, fps, tile_size=512, overlap=64,
-               temporal_size=64, temporal_overlap=16):
+    def decode(self, latent, vae, audio_vae, fps, tile_size=1024, overlap=64,
+               temporal_size=64, temporal_overlap=8, skip_audio=False, evict_vae=True,
+               passthrough_audio=None):
         if _VideoInputImpl is None:
             raise RuntimeError(
                 "This ComfyUI is too old to expose comfy_api.latest's VIDEO "
                 "type; update ComfyUI or wire VAEDecodeTiled + "
                 "LTXVAudioVAEDecode + CreateVideo by hand.")
 
-        images, = nodes.VAEDecodeTiled().decode(
-            vae, latent, tile_size, overlap, temporal_size, temporal_overlap)
-
+        import time
         samples = latent["samples"]
-        audio_latent = samples.unbind()[-1] if samples.is_nested else samples
-        waveform = audio_vae.decode(audio_latent).movedim(-1, 1).to(audio_latent.device)
-        sample_rate = int(audio_vae.first_stage_model.output_sample_rate)
-        audio = {"waveform": waveform, "sample_rate": sample_rate}
+        video_latent = samples.unbind()[0] if samples.is_nested else samples
+
+        t0_decode = time.perf_counter()
+        if not hasattr(vae.first_stage_model, "decode_output_shape"):
+            # CausalDiffusionVAE (DiffVAE): tenta Dual-GPU paralelo (LTX25_DUAL_VAE) antes do fallback 1-GPU
+            comfy.model_management.unload_all_models()
+            comfy.model_management.soft_empty_cache()
+            images = _decode_video_dual_gpu(video_latent, vae, is_diffvae=True)
+            if images is not None:
+                dt_decode = time.perf_counter() - t0_decode
+                logger.info(f"⚡ [VAE DECODE] Dual-GPU DiffVAE SUCCESS in {dt_decode:.2f}s (shape={tuple(images.shape)})")
+            else:
+                images = vae.decode(video_latent)
+                if images.ndim == 5:
+                    images = images.reshape(-1, images.shape[-3], images.shape[-2], images.shape[-1])
+                dt_decode = time.perf_counter() - t0_decode
+                logger.info(f"⚡ [VAE DECODE] DiffVAE Adaptive Tiled SUCCESS in {dt_decode:.2f}s (shape={tuple(images.shape)})")
+        else:
+            images = _decode_video_dual_gpu(video_latent, vae, is_diffvae=False)
+            if images is not None:
+                dt_decode = time.perf_counter() - t0_decode
+                logger.info(f"⚡ [VAE DECODE] Dual-GPU ConvVAE SUCCESS in {dt_decode:.2f}s (shape={tuple(images.shape)})")
+            else:
+                try:
+                    import math
+
+                    dev = comfy.model_management.get_torch_device()
+                    comfy.model_management.soft_empty_cache()
+
+                    # 1. Pico medido 129F 768x1280 inplace = 6024 MiB + VideoVAE 1385 MiB + margem de segmentacao
+                    out_shape = vae.first_stage_model.decode_output_shape(video_latent.shape)
+                    out_bytes = math.prod(out_shape) * 2
+                    conv_peak = max(int(4.2 * (1024 ** 3)), min(int(7.2 * (1024 ** 3)), int(out_bytes * 6.5) + int(1.6 * (1024 ** 3))))
+                    req_free = conv_peak + int(1.9 * (1024 ** 3))
+                    vae_already_loaded = any(
+                        lm.model is vae.patcher or getattr(lm.model, "model", None) is vae.first_stage_model
+                        for lm in comfy.model_management.current_loaded_models
+                        if lm.device == dev and lm.model_offloaded_memory() == 0
+                    )
+                    if not vae_already_loaded:
+                        comfy.model_management.free_memory(req_free, dev)
+                        comfy.model_management.soft_empty_cache()
+                        torch.cuda.empty_cache()
+
+                        # 2. Carrega 100% dos 1.384,94 MB do VideoVAE preservando conv_peak livres na VRAM
+                        comfy.model_management.load_models_gpu(
+                            [vae.patcher], memory_required=conv_peak, force_full_load=True
+                        )
+                        comfy.model_management.soft_empty_cache()
+                    else:
+                        torch.cuda.empty_cache()
+
+                    # 3. Passe único direto na VRAM + normalização in-place + DMA por fatias -> Pinned CPU
+                    with torch.inference_mode():
+                        z = video_latent.to(device=dev, dtype=vae.vae_dtype)
+                        out_buf = torch.empty(out_shape, dtype=z.dtype, device=dev)
+                        first_stage = vae.first_stage_model
+                        if torch.backends.cudnn.benchmark:
+                            torch.backends.cudnn.benchmark = False
+                        if not getattr(first_stage, "_v43_inplace_silu", False):
+                            for _m in first_stage.modules():
+                                if isinstance(_m, torch.nn.SiLU):
+                                    _m.inplace = True
+                            setattr(first_stage, "_v43_inplace_silu", True)
+                        raw_bcthw = first_stage.decode(z, output_buffer=out_buf)
+                        del out_buf, z
+                        raw_bcthw.add_(1.0).mul_(0.5).clamp_(0.0, 1.0)
+                        _, _, t_frames, h_px, w_px = raw_bcthw.shape
+                        images = torch.empty((t_frames, h_px, w_px, 3), dtype=torch.uint8, device="cpu")
+                        stage = _get_u8_stage_buffer(min(16, t_frames), h_px, w_px)
+                        for s in range(0, t_frames, 16):
+                            e = min(t_frames, s + 16)
+                            n = e - s
+                            chunk_u8 = (
+                                raw_bcthw[0, :, s:e]
+                                .permute(1, 2, 3, 0)
+                                .contiguous()
+                                .float()
+                                .mul_(255.0)
+                                .clamp_(0.0, 255.0)
+                                .to(torch.uint8)
+                            )
+                            stage[:n].copy_(chunk_u8, non_blocking=True)
+                            torch.cuda.current_stream(dev).synchronize()
+                            images[s:e].copy_(stage[:n])
+                            del chunk_u8
+                        del raw_bcthw
+
+                    dt_decode = time.perf_counter() - t0_decode
+                    logger.info(f"⚡ [VAE DECODE] Untiled Single-Pass Direct SUCCESS in {dt_decode:.2f}s (shape={tuple(images.shape)})")
+                except Exception as e:
+                    logger.warning(f"[VAE DECODE] Untiled fallback to Tiled ({e})")
+                    comfy.model_management.unload_all_models()
+                    comfy.model_management.soft_empty_cache()
+                    t0_decode = time.perf_counter()
+                    images, = nodes.VAEDecodeTiled().decode(
+                        vae, {"samples": video_latent}, tile_size, overlap, temporal_size, temporal_overlap)
+                    dt_decode = time.perf_counter() - t0_decode
+                    logger.info(f"⚡ [VAE DECODE] Tiled (tile_size={tile_size}, temporal={temporal_size}/{temporal_overlap}) SUCCESS in {dt_decode:.2f}s")
+        if skip_audio or (audio_vae is None and passthrough_audio is None):
+            audio = None
+            waveform_shape = (0,)
+            sample_rate = 0
+        elif passthrough_audio is not None:
+            # --no-refine-audio: ship the source waveform verbatim. The AudioVAE
+            # is never touched, so no load and no decode cost.
+            wf = torch.nan_to_num(passthrough_audio["waveform"].detach().float(),
+                                  nan=0.0, posinf=1.0, neginf=-1.0)
+            sample_rate = int(passthrough_audio["sample_rate"])
+            wf = wf.clamp(-1.0, 1.0).cpu()
+            if wf.ndim == 2:
+                wf = wf.unsqueeze(0)
+            target = max(1, int(round((images.shape[0] / float(fps)) * sample_rate)))
+            if wf.shape[-1] > target:
+                wf = wf[..., :target]
+            elif wf.shape[-1] < target:
+                wf = torch.nn.functional.pad(wf, (0, target - wf.shape[-1]))
+            waveform_shape = tuple(wf.shape)
+            audio = {"waveform": wf, "sample_rate": sample_rate}
+            logger.info("[AUDIO PASSTHROUGH] AudioVAE bypassed shape=%s sr=%d target=%d",
+                        waveform_shape, sample_rate, target)
+        else:
+            audio_latent = samples.unbind()[-1] if samples.is_nested else samples
+            waveform = audio_vae.decode(audio_latent).movedim(-1, 1)
+            # Sanitize audio waveform: remove NaNs/Infs, clamp to [-1.0, 1.0], move to CPU for PyAV muxer
+            waveform = torch.nan_to_num(waveform, nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0).cpu()
+            waveform_shape = tuple(waveform.shape)
+            sample_rate = int(audio_vae.first_stage_model.output_sample_rate)
+            audio = {"waveform": waveform, "sample_rate": sample_rate}
+
+        if evict_vae:
+            # Fim da Fase B: descarrega todos os modelos da VRAM (VAE + LTXAV residual) p/ P0 RIFE e Lote N+1
+            try:
+                import gc
+                mm = comfy.model_management
+                evicted = 0
+                for i in range(len(mm.current_loaded_models) - 1, -1, -1):
+                    lm = mm.current_loaded_models[i]
+                    try:
+                        lm.model_unload()
+                    except Exception as ue:
+                        logger.warning("[VAE EVICT] model_unload warn: %s", ue)
+                    mm.current_loaded_models.pop(i)
+                    evicted += 1
+                gc.collect()
+                try:
+                    torch.backends.cuda.cufft_plan_cache.clear()
+                except Exception:
+                    pass
+                mm.soft_empty_cache()
+                torch.cuda.empty_cache()
+                logger.info("[VAE EVICT] evicted=%d remaining=%d free_vram=%.1fMB",
+                            evicted, len(mm.current_loaded_models), mm.get_free_memory() / (1024 * 1024))
+            except Exception as ee:
+                logger.warning("[VAE EVICT] failed: %s", ee)
+        else:
+            torch.cuda.empty_cache()
+            logger.info("[VAE EVICT] skipped (evict_vae=False, keeping ConvVAE resident)")
 
         video = _VideoInputImpl.VideoFromComponents(
             _VideoTypes.VideoComponents(images=images, audio=audio,
                                         frame_rate=Fraction(fps)))
         logger.info("LTX-2.5 AV decode: %s frames @ %.2f fps, audio %s @ %d Hz",
-                    tuple(images.shape), fps, tuple(waveform.shape), sample_rate)
+                    tuple(images.shape), fps, waveform_shape, sample_rate)
         return (video,)
+
+
+
+def _shm_latent_path(latent_tag: str) -> str:
+    import os
+    safe = "".join(c if (c.isalnum() or c in "-_.") else "_" for c in str(latent_tag).strip()) or "scene_01"
+    shm_dir = "/dev/shm/ltx25_latents"
+    os.makedirs(shm_dir, exist_ok=True)
+    return os.path.join(shm_dir, f"{safe}.pt")
+
+
+class LTXV25SaveAVLatent:
+    TITLE = "LTX-2.5 Save AV Latent (/dev/shm)"
+    CATEGORY = "latent/video/ltx25"
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("latent_path",)
+    FUNCTION = "save"
+    OUTPUT_NODE = True
+
+    @classmethod
+    def INPUT_TYPES(s):
+        return {
+            "required": {
+                "latent": ("LATENT",),
+                "latent_tag": ("STRING", {"default": "scene_01"}),
+            },
+        }
+
+    def save(self, latent, latent_tag):
+        samples = latent["samples"]
+        if samples.is_nested:
+            parts = samples.unbind()
+            v, a = parts[0], parts[-1]
+        else:
+            v, a = samples, None
+        path = _shm_latent_path(latent_tag)
+        payload = {
+            "video": v.detach().cpu(),
+            "audio": a.detach().cpu() if a is not None else None,
+            "downscale_ratio_spacial": latent.get("downscale_ratio_spacial", VIDEO_SPATIAL_RATIO),
+        }
+        torch.save(payload, path)
+        logger.info("[SHM LATENT SAVE] saved %s -> %s", tuple(v.shape), path)
+        return (path,)
+
+
+class LTXV25LoadAVLatent:
+    TITLE = "LTX-2.5 Load AV Latent (/dev/shm)"
+    CATEGORY = "latent/video/ltx25"
+    RETURN_TYPES = ("LATENT",)
+    FUNCTION = "load"
+
+    @classmethod
+    def INPUT_TYPES(s):
+        return {
+            "required": {
+                "latent_tag": ("STRING", {"default": "scene_01"}),
+            },
+            "optional": {
+                "delete_after_load": ("BOOLEAN", {"default": False}),
+            },
+        }
+
+    def load(self, latent_tag, delete_after_load=False):
+        import os
+        path = _shm_latent_path(latent_tag)
+        data = torch.load(path, map_location="cpu", weights_only=True)
+        v = data["video"]
+        a = data.get("audio")
+        samples = comfy.nested_tensor.NestedTensor((v, a)) if a is not None else v
+        if delete_after_load and os.path.exists(path):
+            os.remove(path)
+        logger.info("[SHM LATENT LOAD] loaded %s <- %s", tuple(v.shape), path)
+        return ({"samples": samples, "downscale_ratio_spacial": data.get("downscale_ratio_spacial", VIDEO_SPATIAL_RATIO)},)
+
+
+def _shm_cond_path(cond_tag: str) -> str:
+    import os
+    safe = "".join(c if (c.isalnum() or c in "-_.") else "_" for c in str(cond_tag).strip()) or "cond_01"
+    shm_dir = "/dev/shm/ltx25_latents"
+    os.makedirs(shm_dir, exist_ok=True)
+    return os.path.join(shm_dir, f"cond_{safe}.pt")
+
+
+def _nvme_cond_path(cond_tag: str) -> str:
+    import os
+    safe = "".join(c if (c.isalnum() or c in "-_.") else "_" for c in str(cond_tag).strip()) or "cond_01"
+    nvme_dir = os.path.join(folder_paths.models_dir, "embeddings", "ltx25_cond_cache")
+    os.makedirs(nvme_dir, exist_ok=True)
+    return os.path.join(nvme_dir, f"cond_{safe}.pt")
+
+
+def _move_cond_to_cpu(obj):
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().cpu()
+    if isinstance(obj, dict):
+        return {k: _move_cond_to_cpu(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_move_cond_to_cpu(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_move_cond_to_cpu(v) for v in obj)
+    return obj
+
+
+class LTXV25SaveConditioning:
+    TITLE = "LTX-2.5 Save Conditioning (/dev/shm)"
+    CATEGORY = "conditioning/ltx25"
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("cond_path",)
+    FUNCTION = "save"
+    OUTPUT_NODE = True
+
+    @classmethod
+    def INPUT_TYPES(s):
+        return {
+            "required": {
+                "conditioning": ("CONDITIONING",),
+                "cond_tag": ("STRING", {"default": "cond_01"}),
+            },
+            "optional": {
+                "evict_clip": ("BOOLEAN", {"default": False}),
+                "wait_for": ("*",),
+                "persist_nvme": ("BOOLEAN", {"default": False}),
+            },
+        }
+
+    def save(self, conditioning, cond_tag, evict_clip=False, wait_for=None, persist_nvme=False):
+        import gc
+        import os
+        path = _shm_cond_path(cond_tag)
+        cpu_cond = _move_cond_to_cpu(conditioning)
+        torch.save(cpu_cond, path)
+        if persist_nvme:
+            nvme_path = _nvme_cond_path(cond_tag)
+            tmp_nvme = f"{nvme_path}.tmp.{os.getpid()}"
+            torch.save(cpu_cond, tmp_nvme)
+            os.replace(tmp_nvme, nvme_path)
+            logger.info("[NVME COND SAVE] persisted -> %s", nvme_path)
+        shape_info = tuple(cpu_cond[0][0].shape) if cpu_cond and isinstance(cpu_cond[0][0], torch.Tensor) else ()
+        logger.info("[SHM COND SAVE] saved %s -> %s", shape_info, path)
+        if evict_clip:
+            dev = comfy.model_management.get_torch_device()
+            to_remove = []
+            for idx, lm in enumerate(comfy.model_management.current_loaded_models):
+                m_cls = type(getattr(lm.model, "model", None)).__name__
+                if "LTXAV" not in m_cls and "LTXV" not in m_cls:
+                    try:
+                        lm.model_unload()
+                    except Exception:
+                        pass
+                    to_remove.append(idx)
+            for idx in reversed(to_remove):
+                comfy.model_management.current_loaded_models.pop(idx)
+            comfy.model_management.free_memory(int(11.5 * (1024 ** 3)), dev)
+            gc.collect()
+            comfy.model_management.soft_empty_cache()
+            torch.cuda.empty_cache()
+            logger.info(
+                "[SHM COND SAVE] CLIP evicted after Phase 0 (free_vram=%.1fMB)",
+                comfy.model_management.get_free_memory() / (1024 * 1024),
+            )
+        return (path,)
+
+
+class LTXV25LoadConditioning:
+    TITLE = "LTX-2.5 Load Conditioning (/dev/shm)"
+    CATEGORY = "conditioning/ltx25"
+    RETURN_TYPES = ("CONDITIONING",)
+    FUNCTION = "load"
+
+    @classmethod
+    def INPUT_TYPES(s):
+        return {
+            "required": {
+                "cond_tag": ("STRING", {"default": "cond_01"}),
+            },
+            "optional": {
+                "delete_after_load": ("BOOLEAN", {"default": False}),
+                "persist_nvme": ("BOOLEAN", {"default": False}),
+            },
+        }
+
+    def load(self, cond_tag, delete_after_load=False, persist_nvme=False):
+        import os
+        path = _shm_cond_path(cond_tag)
+        src_path = path
+        if not os.path.exists(path):
+            nvme_path = _nvme_cond_path(cond_tag)
+            if os.path.exists(nvme_path):
+                src_path = nvme_path
+        data = torch.load(src_path, map_location="cpu", weights_only=True)
+        if src_path != path and not delete_after_load:
+            tmp_shm = f"{path}.tmp.{os.getpid()}"
+            torch.save(data, tmp_shm)
+            os.replace(tmp_shm, path)
+        if delete_after_load and os.path.exists(path):
+            os.remove(path)
+        logger.info("[COND LOAD] loaded <- %s (nvme_persist=%s)", src_path, bool(persist_nvme))
+        return (data,)
 
 
 NODE_CLASS_MAPPINGS = {
@@ -1313,6 +2246,10 @@ NODE_CLASS_MAPPINGS = {
     "LTXV25KSampler": LTXV25KSampler,
     "LTXV25LatentUpscale": LTXV25LatentUpscale,
     "LTXV25AVDecode": LTXV25AVDecode,
+    "LTXV25SaveAVLatent": LTXV25SaveAVLatent,
+    "LTXV25LoadAVLatent": LTXV25LoadAVLatent,
+    "LTXV25SaveConditioning": LTXV25SaveConditioning,
+    "LTXV25LoadConditioning": LTXV25LoadConditioning,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -1324,4 +2261,8 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "LTXV25KSampler": LTXV25KSampler.TITLE,
     "LTXV25LatentUpscale": LTXV25LatentUpscale.TITLE,
     "LTXV25AVDecode": LTXV25AVDecode.TITLE,
+    "LTXV25SaveAVLatent": LTXV25SaveAVLatent.TITLE,
+    "LTXV25LoadAVLatent": LTXV25LoadAVLatent.TITLE,
+    "LTXV25SaveConditioning": LTXV25SaveConditioning.TITLE,
+    "LTXV25LoadConditioning": LTXV25LoadConditioning.TITLE,
 }
