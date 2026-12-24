@@ -1242,6 +1242,155 @@ class LTXV25LatentUpscale:
         return (upscaled,)
 
 
+def _decode_video_dual_gpu(video_latent, vae, is_diffvae: bool):
+    """Decode video latent (DiffVAE or ConvVAE) in parallel across 2 GPUs.
+
+    Temporal split with causal overlap blend (T_px = T*8 - 7).
+    Controlled by LTX25_DUAL_VAE=1 (default on when >=2 CUDA devices).
+    Returns [T_px, H_px, W_px, 3] on CPU (uint8 0..255 for ConvVAE, float 0..1 for DiffVAE),
+    or None when guard fails so caller falls back to single-GPU path.
+    """
+    import os
+    import copy
+    import concurrent.futures
+    import torch
+    import comfy.model_management
+    import comfy.utils
+
+    if os.environ.get("LTX25_DUAL_VAE", "1") == "0":
+        return None
+    if torch.cuda.device_count() < 2:
+        return None
+    if video_latent.ndim != 5 or video_latent.shape[0] != 1 or video_latent.shape[2] < 6:
+        return None
+
+    first_stage = vae.first_stage_model
+    vae_dev = getattr(vae, "device", None)
+    if vae_dev is not None and getattr(vae_dev, "type", None) == "cuda":
+        dev0 = vae_dev
+    else:
+        dev0 = torch.device("cuda:0")
+    dev0_idx = dev0.index if dev0.index is not None else 0
+    dev1 = torch.device(f"cuda:{1 - dev0_idx}")
+
+    T = int(video_latent.shape[2])
+    t_mid = T // 2
+    t_ov = min(2, T - t_mid)
+    c0 = video_latent[:, :, : t_mid + t_ov].contiguous()
+    t1_start = t_mid - 1
+    c1 = video_latent[:, :, t1_start:].contiguous()
+
+    comfy.model_management.unload_all_models()
+    comfy.model_management.soft_empty_cache()
+    for d in (dev0, dev1):
+        try:
+            with torch.cuda.device(d):
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+    first_stage.to("cpu")
+    m1 = copy.deepcopy(first_stage)
+    m0 = first_stage.to(device=dev0, dtype=vae.vae_dtype)
+    m1 = m1.to(device=dev1, dtype=vae.vae_dtype)
+
+    def _decode_half(m, chunk, dev):
+        torch.cuda.set_device(dev)
+        with torch.cuda.device(dev), torch.inference_mode():
+            if is_diffvae:
+                tile = max(1, 256 // int(vae.spacial_compression_decode()))
+                overlap = max(1, tile // 4)
+                budget = int(torch.cuda.get_device_properties(dev).total_memory * 0.8)
+                tile_t = int(chunk.shape[2])
+
+                def _est(tt, txy):
+                    return vae.memory_used_decode(vae._tile_bounded_shape(chunk.shape, txy, txy, tt), vae.vae_dtype)
+
+                while tile_t > 2 and _est(tile_t, tile) > budget:
+                    tile_t = -(-tile_t // 2)
+                while tile * 2 <= max(chunk.shape[3], chunk.shape[4]) and _est(tile_t, tile * 2) <= budget:
+                    tile *= 2
+
+                def decode_fn(a):
+                    return m.decode(a.to(device=dev, dtype=vae.vae_dtype)).to(dtype=vae.vae_output_dtype())
+
+                out = comfy.utils.tiled_scale_multidim(
+                    chunk,
+                    decode_fn,
+                    tile=(tile_t, tile, tile),
+                    overlap=(1, overlap, overlap),
+                    upscale_amount=vae.upscale_ratio,
+                    out_channels=vae.output_channels,
+                    output_device=torch.device("cpu"),
+                    index_formulas=vae.upscale_index_formula,
+                )
+                vae.process_output(out)
+                out = out.movedim(1, -1)[0].contiguous()
+                torch.cuda.synchronize(dev)
+                return out
+            else:
+                z = chunk.to(device=dev, dtype=vae.vae_dtype)
+                out_buf = torch.empty(m.decode_output_shape(z.shape), dtype=z.dtype, device=dev)
+                raw = m.decode(z, output_buffer=out_buf)
+                del out_buf, z
+                raw.add_(1.0).mul_(0.5).clamp_(0.0, 1.0)
+                _, _, t_px, h_px, w_px = raw.shape
+                out_cpu = torch.empty((t_px, h_px, w_px, 3), dtype=torch.uint8, device="cpu")
+                for s in range(0, t_px, 16):
+                    e = min(t_px, s + 16)
+                    out_cpu[s:e].copy_(
+                        raw[0, :, s:e].permute(1, 2, 3, 0).float().mul_(255.0).clamp_(0.0, 255.0).to(torch.uint8).cpu()
+                    )
+                del raw
+                torch.cuda.synchronize(dev)
+                return out_cpu
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f0 = pool.submit(_decode_half, m0, c0, dev0)
+            f1 = pool.submit(_decode_half, m1, c1, dev1)
+            img0 = f0.result()
+            img1 = f1.result()
+    except Exception as e:
+        logger.warning(f"[VAE DECODE] Dual-GPU failed ({e}); falling back to 1-GPU path")
+        img0 = img1 = None
+    finally:
+        try:
+            del m1
+        except Exception:
+            pass
+        try:
+            first_stage.to("cpu")
+        except Exception:
+            pass
+        for d in (dev1, dev0):
+            try:
+                with torch.cuda.device(d):
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+    if img0 is None or img1 is None:
+        return None
+
+    total_frames = T * 8 - 7
+    c0_len = int(img0.shape[0])
+    s1 = t1_start * 8
+    ov_start = min(c0_len, s1 + 8)
+    ov_end = c0_len
+    n_blend = max(0, ov_end - ov_start)
+    images = torch.empty((total_frames,) + tuple(img0.shape[1:]), dtype=img0.dtype, device="cpu")
+    if ov_start > 0:
+        images[:ov_start] = img0[:ov_start]
+    if n_blend > 0:
+        w = torch.linspace(0.0, 1.0, n_blend + 2, dtype=torch.float32)[1:-1].view(-1, 1, 1, 1)
+        blended = img0[ov_start:ov_end].float() * (1.0 - w) + img1[ov_start - s1 : ov_end - s1].float() * w
+        images[ov_start:ov_end] = blended.to(dtype=img0.dtype)
+    if total_frames > ov_end:
+        images[ov_end:] = img1[ov_end - s1 : total_frames - s1]
+    return images
+
+
 class LTXV25AVDecode:
     """Joint AV latent -> muxed VIDEO, in one node.
 
@@ -1287,8 +1436,13 @@ class LTXV25AVDecode:
                 "type; update ComfyUI or wire VAEDecodeTiled + "
                 "LTXVAudioVAEDecode + CreateVideo by hand.")
 
-        images, = nodes.VAEDecodeTiled().decode(
-            vae, latent, tile_size, overlap, temporal_size, temporal_overlap)
+        samples = latent["samples"]
+        video_latent = samples.unbind()[0] if samples.is_nested else samples
+        is_diffvae = not hasattr(vae.first_stage_model, "decode_output_shape")
+        images = _decode_video_dual_gpu(video_latent, vae, is_diffvae)
+        if images is None:
+            images, = nodes.VAEDecodeTiled().decode(
+                vae, latent, tile_size, overlap, temporal_size, temporal_overlap)
 
         samples = latent["samples"]
         audio_latent = samples.unbind()[-1] if samples.is_nested else samples
