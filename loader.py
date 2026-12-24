@@ -278,7 +278,7 @@ def gguf_sd_loader(path, handle_prefix="model.diffusion_model.", is_text_model=F
         # weight — comfy's MiniMaxMusic3Tokenizer does .numpy().tobytes() on it,
         # so it has to survive verbatim. Wrapping it in a GGMLTensor (or letting
         # the non-weight float32 branch below dequantize it) destroys the bytes.
-        if sd_key == "tokenizer_json":
+        if sd_key == "tokenizer_json" or sd_key.startswith("hf_asset__"):
             if torch_tensor.dtype != torch.uint8:
                 # Some writers store the blob as floats — one float per byte
                 # (merge-ui's quantizer did this to every 1-D tensor). Byte
@@ -333,7 +333,7 @@ def gguf_sd_loader(path, handle_prefix="model.diffusion_model.", is_text_model=F
         # (e.g. LTX-2 learnable_registers) must already be real float tensors.
         # Buffers stored as F16 (e.g. MiniMax-H3 adaln_t_table) need the same treatment:
         # nothing casts them at the use site and they meet float32 math there.
-        elif not sd_key.endswith((".weight", ".bias")) and state_dict[sd_key].dtype != torch.float32:
+        elif not sd_key.endswith((".weight", ".bias")) and state_dict[sd_key].dtype != torch.float32 and is_quantized(state_dict[sd_key]):
             state_dict[sd_key] = dequantize_tensor(state_dict[sd_key], dtype=torch.float32)
 
         # keep track of loaded tensor types
