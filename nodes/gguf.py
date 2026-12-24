@@ -94,13 +94,16 @@ class GGUFModelPatcher(comfy.model_patcher.ModelPatcher):
     mmap_released = False
     named_modules_to_munmap = {}
 
-    # PR #469: partial load/unload must also force weight patching so quantized
-    # mmap tensors are not left half-applied.
+    # PR #469: partial load/unload must force weight patching when mmap has not
+    # yet been released or LoRA patches are active under lowvram; never force
+    # unpatch+reload when mmap is released and no active LoRA patches need it.
     def partially_unload(self, *args, force_patch_weights=False, **kwargs):
-        return super().partially_unload(*args, force_patch_weights=True, **kwargs)
+        should_force = force_patch_weights or (not self.mmap_released) or bool(self.patches)
+        return super().partially_unload(*args, force_patch_weights=should_force, **kwargs)
 
     def partially_load(self, *args, force_patch_weights=False, **kwargs):
-        return super().partially_load(*args, force_patch_weights=True, **kwargs)
+        should_force = force_patch_weights or (not self.mmap_released) or (bool(self.patches) and self.model.model_lowvram)
+        return super().partially_load(*args, force_patch_weights=should_force, **kwargs)
 
     def load(self, *args, force_patch_weights=False, **kwargs):
         if not self.mmap_released:
