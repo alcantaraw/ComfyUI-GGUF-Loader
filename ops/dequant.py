@@ -86,7 +86,10 @@ def split_block_dims(blocks, *args):
 
 # Full weights #
 def dequantize_blocks_BF16(blocks, block_size, type_size, dtype=None):
-    return (blocks.view(torch.int16).to(torch.int32) << 16).view(torch.float32)
+    if not blocks.is_contiguous():
+        blocks = blocks.contiguous()
+    out = blocks.view(torch.bfloat16)
+    return out if dtype in (None, torch.bfloat16) else out.to(dtype)
 
 # Legacy Quants #
 def dequantize_blocks_Q8_0(blocks, block_size, type_size, dtype=None):
